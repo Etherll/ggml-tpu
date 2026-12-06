@@ -357,12 +357,12 @@ struct GraphKey {
     uint64_t a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full;
     uint64_t n = 0;
     bool operator==(const GraphKey & o) const { return a == o.a && b == o.b && n == o.n; }
-    void push_back(uint64_t v) {
+    void push_back(uint64_t v) {  // two independent multiply-xorshift lanes
         n++;
-        a ^= v + 0x9E3779B97F4A7C15ull + (a << 6) + (a >> 2);
-        a *= 0xFF51AFD7ED558CCDull;
-        b = (b ^ (v * 0xC4CEB9FE1A85EC53ull)) * 0x100000001B3ull;
-        b ^= b >> 29;
+        a = (a ^ v) * 0xFF51AFD7ED558CCDull;
+        a ^= a >> 29;
+        b = (b + v) * 0xC4CEB9FE1A85EC53ull;
+        b ^= b >> 31;
     }
 };
 struct GraphKeyHash {
@@ -387,19 +387,48 @@ static void fp_tensor(GraphKey & k, const ggml_tensor * t) {
     for (int i = 0; i < GGML_MAX_SRC; i++) k.push_back((uint64_t) (uintptr_t) t->src[i]);
 }
 
+// tensors already hashed in this fingerprint: open addressing, entries stamped with the call's generation so the
+// table is reused without clearing
+struct SeenSet {
+    std::vector<std::pair<const void *, uint32_t>> slots;
+    uint32_t gen = 0;
+    void reset(size_t n) {
+        size_t cap = 1024;
+        while (cap < 4 * n) cap <<= 1;
+        if (slots.size() < cap) slots.assign(cap, {nullptr, 0});
+        if (++gen == 0) {
+            std::fill(slots.begin(), slots.end(), std::make_pair((const void *) nullptr, 0u));
+            gen = 1;
+        }
+    }
+    bool insert(const void * p) {  // true if p was not in the set
+        const size_t mask = slots.size() - 1;
+        for (size_t h = (size_t) (((uintptr_t) p * 0x9E3779B97F4A7C15ull) >> 32) & mask;; h = (h + 1) & mask) {
+            auto & s = slots[h];
+            if (s.second != gen) { s = {p, gen}; return true; }
+            if (s.first == p) return false;
+        }
+    }
+};
+
+// called under keep_mu
 static GraphKey fingerprint(const ggml_cgraph * g, bool mat_all, const std::unordered_set<const ggml_tensor *> & keep) {
+    static SeenSet seen;
     GraphKey k;
     k.push_back(mat_all ? 1 : 0);
     const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(g));
+    seen.reset((size_t) n * 4);
+    // each distinct tensor is hashed once, where it is first met; the node's own fields hold its sources' addresses
+    auto fp_once = [&](const ggml_tensor * x) { if (seen.insert(x)) fp_tensor(k, x); };
     for (int i = 0; i < n; i++) {
         const ggml_tensor * t = ggml_graph_node(const_cast<ggml_cgraph *>(g), i);
-        fp_tensor(k, t);
+        fp_once(t);
         for (int s = 0; s < GGML_MAX_SRC; s++) {
             if (!t->src[s]) continue;
-            fp_tensor(k, t->src[s]);
-            if (t->src[s]->view_src) fp_tensor(k, t->src[s]->view_src);
+            fp_once(t->src[s]);
+            if (t->src[s]->view_src) fp_once(t->src[s]->view_src);
         }
-        if (t->view_src) fp_tensor(k, t->view_src);
+        if (t->view_src) fp_once(t->view_src);
         k.push_back(keep.count(t) || keep.count(t->view_src ? t->view_src : t) ? 1 : 0);
     }
     return k;

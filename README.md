@@ -12,7 +12,7 @@ Builds against current llama.cpp, runs every block-quantized GGUF type, MoE mode
 - **KV cache donation.** Roots written in place are aliased to their inputs (`tf.aliasing_output`): XLA updates the cache in place instead of copying it into a new buffer every step.
 - **Flash attention** (`-fa on`): masks, GQA, logit softcap, ALiBi, attention sinks, per-stream K/V row lists (`kv_rows`) and indexed bias. SOFT_MAX also takes ALiBi and sinks. Fully masked rows give 0, as on the CPU.
 - **MoE:** MUL_MAT_ID (selected experts gathered for decode, every expert per row chunk for prompts; expert id -1 skips), ARGSORT, TOP_K, ADD_ID, REPEAT, FILL, SOFTPLUS, SWIGLU_OAI.
-- **Graph fingerprint** hashed while it is read instead of concatenated (about 1 MB of fields per token for a 4B model): 92.6 → 138.9 tok/s decode on its own.
+- **Graph fingerprint** hashed while it is read instead of concatenated (about 1 MB of fields per token for a 4B model): 92.6 → 138.9 tok/s decode on its own. Each distinct tensor is then hashed once per graph, with a cheaper 128-bit mixer: 0.46 → 0.21 ms of host time per token, tg128 142.6 → 152.2 tok/s.
 - **Split graphs:** once any op is turned down, every intermediate is kept, so later splits on the TPU can read what earlier ones computed. Empty (0-element) nodes are not lowered.
 - **Defaults:** `GGML_TPU_PRECISION=DEFAULT` (bf16 operands, f32 accumulation); compiled programs cached in `~/.cache/ggml-tpu/programs`; `libtpu.so` found in the usual Python locations; `TPU_SKIP_MDS_QUERY=1` when `TPU_ACCELERATOR_TYPE` is set (otherwise each process waits on metadata-server timeouts, minutes on Colab); host-side weight conversion uses every core.
 - **llama.cpp patches** (`scripts/patch-llama-cpp.py`, idempotent): `LLAMA_KV_PAD=pow2` (default) rounds the KV window to a power of two ≥ 256 (`full` = whole cache, as `LLAMA_KV_FULL=1`); `LLAMA_UBATCH_BUCKETS` (default `512,64,8,1`) cuts prompt ubatches at those sizes only; `libggml-tpu.so` next to the binaries loads with the in-tree backends, so no `GGML_BACKEND_PATH` or `-dev` flag.
@@ -39,10 +39,13 @@ Colab v5e-1, 2026-12-06, libtpu 0.0.50, llama.cpp = Unsloth Studio's source tree
 | + hashed fingerprint | int8c | 0 | 2504 | 138.9 |
 | + flash attention | int8c | 1 | 18564 | 142.6 |
 | + flash attention | bf16 | 1 | 17369 | 81.6 |
+| + fingerprint hashes each tensor once | int8c | 1 | 19622 | 152.2 |
 
-Through Unsloth Studio (its llama-server flags, `--parallel 4`), Q8_0: 139–141 tok/s decode (server timings, 300-token replies), 0.29 s to first streamed token.
+Through Unsloth Studio (its llama-server flags, `--parallel 4`), Q8_0: 141–162 tok/s decode (server timings, 300-token replies, programs cached), 0.29 s to first streamed token.
 
-Decode against context, same server flags, second pass (programs compiled): 141 tok/s at 15 tokens, 114 at 2k, 90 at 6k. Attention reads the KV cache at about 300 GB/s of the v5e's 819; contracting K/V in the cache's own row layout and a bf16 cache (`-ctk bf16 -ctv bf16`: 102 against 95 tok/s at 7k, within noise) did not change that.
+Where a decode step goes (`llama-completion`, `GGML_TPU_VERBOSE=1`, programs cached): 6.7 ms per token, of which about 5.5 ms is the device reading ~3.6 GB of int8 weights (~85% of the v5e's HBM bandwidth) and the rest host work (0.21 ms graph fingerprint, llama.cpp graph build and sampling).
+
+Decode against context, same server flags, second pass (programs compiled): 141 tok/s at 15 tokens, 114 at 2k, 90 at 6k. Attention at long context, what was tried: contracting K/V in the cache's own row layout (no change); a bf16 cache (`-ctk bf16 -ctv bf16`: 102 against 95 tok/s at 7k, within noise); multiply-and-reduce instead of dots (57 against 95 tok/s at 7k, worse); a Pallas/Mosaic decode-attention kernel emitted as a `tpu_custom_call` from C++ (streams the cache at 745 GB/s in isolation against XLA's 372, and gives byte-identical greedy output, but in the model 103.7 ± 8 against 99.6 ± 9 tok/s at 7k, within noise, and it cannot serve Studio's `kv_rows` path, so it was not kept). Studio's `kv_rows` path keeps the cache in place (no whole-cache copies in the optimized HLO).
 
 Compiles: every (ubatch bucket, KV window) pair is one XLA program, about 7 s to compile for this model. The first 1.7k-token prompt on an empty cache took 45 s, the first 2.7k-token one 38 s; after restarting the server, with the programs on disk, 5.4 s and 4.8 s. Within one server, the first time a reply's context crosses a window boundary (256, 512, 1024, ...) generation stalls once for that compile (21.6 tok/s for that 128-token reply, 114 the next time). `LLAMA_KV_PAD=full` needs one program per ubatch size only, at the cost of decode speed at short contexts (the whole cache is read every token).
 
