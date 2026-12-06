@@ -1404,7 +1404,8 @@ Lowered Lowerer::run(const ggml_cgraph * g) {
 
     for (const ggml_tensor * X : nodes) {
         if (is_view_op(X->op)) continue;
-        V v = b_.convert(compute(X), et_of(X->type));
+        // an empty node (e.g. a 0-token graph llama.cpp builds while reserving) needs no lowering
+        V v = ggml_nelements(X) == 0 ? b_.splat(0, shape4(X), et_of(X->type)) : b_.convert(compute(X), et_of(X->type));
         v = b_.reshape(v, shape4(X));
         nodeval_[X] = v;
         const ggml_tensor * R = root_of(X);

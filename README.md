@@ -4,6 +4,55 @@
 
 A ggml backend that runs llama.cpp models through XLA, the compiler behind JAX and TPUs. It loads into an unmodified llama.cpp build as an out-of-tree backend (`GGML_BACKEND_PATH`) and shows up as device `TPU0`.
 
+## This fork (Etherll/ggml-tpu)
+
+Builds against current llama.cpp, runs every block-quantized GGUF type, MoE models and flash attention, and drops into Unsloth Studio. Changes from upstream:
+
+- **`GGML_TPU_QUANT=int8c` (new default).** Any type ggml can dequantize (Q4_0…Q8_0, K-quants, IQ-quants, MXFP4) is requantized on upload to int8 with one f32 scale per output row; the scale is applied to the matmul result, so the matrix unit reads the int8 codes. Half the bytes per token of `bf16`. Types that need a scale tensor (NVFP4) stay on the CPU. `bf16`, `int8` and `packed` work as before.
+- **KV cache donation.** Roots written in place are aliased to their inputs (`tf.aliasing_output`): XLA updates the cache in place instead of copying it into a new buffer every step.
+- **Flash attention** (`-fa on`): masks, GQA, logit softcap, ALiBi, attention sinks, per-stream K/V row lists (`kv_rows`) and indexed bias. SOFT_MAX also takes ALiBi and sinks. Fully masked rows give 0, as on the CPU.
+- **MoE:** MUL_MAT_ID (selected experts gathered for decode, every expert per row chunk for prompts; expert id -1 skips), ARGSORT, TOP_K, ADD_ID, REPEAT, FILL, SOFTPLUS, SWIGLU_OAI.
+- **Graph fingerprint** hashed while it is read instead of concatenated (about 1 MB of fields per token for a 4B model): 92.6 → 138.9 tok/s decode on its own.
+- **Split graphs:** once any op is turned down, every intermediate is kept, so later splits on the TPU can read what earlier ones computed. Empty (0-element) nodes are not lowered.
+- **Defaults:** `GGML_TPU_PRECISION=DEFAULT` (bf16 operands, f32 accumulation); compiled programs cached in `~/.cache/ggml-tpu/programs`; `libtpu.so` found in the usual Python locations; `TPU_SKIP_MDS_QUERY=1` when `TPU_ACCELERATOR_TYPE` is set (otherwise each process waits on metadata-server timeouts, minutes on Colab); host-side weight conversion uses every core.
+- **llama.cpp patches** (`scripts/patch-llama-cpp.py`, idempotent): `LLAMA_KV_PAD=pow2` (default) rounds the KV window to a power of two ≥ 256 (`full` = whole cache, as `LLAMA_KV_FULL=1`); `LLAMA_UBATCH_BUCKETS` (default `512,64,8,1`) cuts prompt ubatches at those sizes only; `libggml-tpu.so` next to the binaries loads with the in-tree backends, so no `GGML_BACKEND_PATH` or `-dev` flag.
+
+### Build and use
+
+```bash
+bash scripts/build-llama-tpu.sh [llama.cpp source] [output]   # defaults: ~/.unsloth/llama.cpp -> ~/.unsloth/llama.cpp-tpu
+~/.unsloth/llama.cpp-tpu/build/bin/llama-server -m model.gguf -fa on -c 8192   # runs on TPU0
+```
+
+Unsloth Studio: start it with `LLAMA_SERVER_PATH=~/.unsloth/llama.cpp-tpu/build/bin/llama-server`. Studio's own flags (`--flash-attn on --parallel 4 --kv-unified --fit on ...`) work unchanged. On Colab, start processes from the notebook kernel (or copy its `TPU_*` variables), so libtpu skips the metadata server.
+
+### Measurements
+
+Colab v5e-1, 2026-12-06, libtpu 0.0.50, llama.cpp = Unsloth Studio's source tree (upstream b13019 + Unsloth patches), Qwen3-4B-Instruct-2507 (Q8_0 `391c1e410fd9f4cf…`, Q4_K_M `3605803b982cb64a…`).
+
+`llama-bench -ngl 99 -p 512 -n 128`, Q8_0:
+
+| build | `GGML_TPU_QUANT` | fa | pp512 tok/s | tg128 tok/s |
+| --- | --- | --: | --: | --: |
+| upstream ggml-tpu 98107ca | bf16 | 0 | 2061 | 59.6 |
+| int8c + KV donation | int8c | 0 | 2321 | 92.6 |
+| + hashed fingerprint | int8c | 0 | 2504 | 138.9 |
+| + flash attention | int8c | 1 | 18564 | 142.6 |
+| + flash attention | bf16 | 1 | 17369 | 81.6 |
+
+Through Unsloth Studio (its llama-server flags, `--parallel 4`), Q8_0: 139–141 tok/s decode (server timings, 300-token replies), 0.29 s to first streamed token. Empty program cache: model load 18.7 s, first short reply 5.1 s, next 0.5 s; first 1.8k-token prompt 49.6 s and first 2.8k-token prompt 67.4 s (new prompt-bucket × KV-window programs compile once, then come from the cache).
+
+Perplexity, `llama-perplexity -c 512 --chunks 16` on 685 kB of Markdown docs:
+
+| model | CPU | TPU int8c | TPU bf16 |
+| --- | --: | --: | --: |
+| Q8_0 | 6.3870 | 6.4280 (+0.64%) | 6.3849 |
+| Q4_K_M | 6.4553 | 6.4505 | 6.4347 |
+
+`test-backend-ops -b TPU0` (`GGML_TPU_QUANT=bf16`): MUL_MAT 2986/2986, MUL_MAT_ID 1317/1317, FLASH_ATTN_EXT 3901/3901, SOFT_MAX 241/241, ARGSORT 101/101, TOP_K 550/550, ADD_ID 73/73, REPEAT 18/18, FILL 10/10, SWIGLU 36/36, SWIGLU_OAI 24/24, SOFTPLUS 29/29. GET_ROWS on quantized rows fails the 1e-7 tolerance by bf16 rounding, as upstream.
+
+MoE, OLMoE-1B-7B-0924-Instruct Q4_K_M (`8c310f1435a12223…`) through Studio: whole graph on the TPU, 48.7 tok/s end to end (256-token reply), 0.64 s to first streamed token.
+
 #### How it works
 
 llama.cpp hands each backend a graph of tensor operations. Every other ggml backend executes that graph one operation at a time with hand-written kernels. This backend turns the whole graph into one StableHLO program, compiles it with XLA, caches the compiled program by its text, and runs it on device-resident tensors.
@@ -12,7 +61,7 @@ llama.cpp hands each backend a graph of tensor operations. Every other ggml back
 - **Views are memory views.** ggml views (reshape, permute, KV cache slices) are offsets and strides into a parent tensor. They are lowered to reshape + slice + transpose when the strides allow it, and to gather/scatter otherwise. In-place writes (`SET_ROWS` into the KV cache, `CPY` into a view) update the parent tensor's value inside the program and come back as program outputs.
 - **Program outputs** are the graph's final nodes, tensors llama.cpp flags as outputs, and every tensor the graph writes in place. So are the inputs of any operation this backend turns down, because llama.cpp's scheduler runs that operation on the CPU and reads its inputs from here afterwards. Other intermediates are dropped; reading one aborts with a message naming `GGML_TPU_MATERIALIZE_ALL=1`. Keeping every intermediate costs half the speed (below).
 - **Q4_0 and Q8_0 weights** have three device formats, chosen with `GGML_TPU_QUANT`:
-  - `bf16` (default): dequantized to bf16 once, on upload. Fastest, but bf16 rounding changes most weights: on `gemma-4-E2B-it-q4_0-exact.gguf`, 70.7% of the file's 4,628,283,392 Q4_0 weights change value, by at most 0.39%. Takes 3.6x the device memory of the packed blocks.
+  - `bf16` (the upstream default; this fork defaults to `int8c`, above): dequantized to bf16 once, on upload. Fastest, but bf16 rounding changes most weights: on `gemma-4-E2B-it-q4_0-exact.gguf`, 70.7% of the file's 4,628,283,392 Q4_0 weights change value, by at most 0.39%. Takes 3.6x the device memory of the packed blocks.
   - `int8`: exact. Two arrays per weight, int8 codes and one f32 scale per 32-weight block, both stored column-major (K before M), which is the layout the TPU's int8 matrix multiply wants; in row-major order XLA transposed every weight in every program. Every weight is rebuilt exactly as code × scale inside the matrix multiply. The weights stay exact at any precision; the activations are rounded to bf16 below `GGML_TPU_PRECISION=HIGHEST`.
   - `packed`: ggml's 18- or 34-byte blocks as they are, dequantized exactly inside every program. Exact, and slower than `int8`.
 - **The graph cache** is keyed by a fingerprint of the graph's tensors, so a graph llama.cpp reuses skips lowering; programs are also cached by their text.

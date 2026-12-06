@@ -8,6 +8,7 @@
 #include "exec.h"
 #include "lower.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -333,6 +334,11 @@ static ggml_backend_buffer_type_t buffer_type() {
 static std::mutex                              keep_mu;
 static std::unordered_set<const ggml_tensor *> keep_set;
 
+// Set once the scheduler has been told an op is not supported here: the graph is then split between backends,
+// and a later split on this backend may read an intermediate an earlier split computed, which the per-split
+// lowering cannot see. From then on every intermediate is kept (as GGML_TPU_MATERIALIZE_ALL=1 does).
+static std::atomic<bool> g_split_graphs{false};
+
 static void keep_inputs_of(const ggml_tensor * op) {
     std::lock_guard<std::mutex> lk(keep_mu);
     if (keep_set.size() > (1u << 16)) keep_set.clear();  // stale addresses from old graphs
@@ -474,7 +480,7 @@ static ggml_status be_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph
     auto secs = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double>(b - a).count(); };
     try {
         auto t0 = clk::now();
-        const bool mat_all = env_flag("GGML_TPU_MATERIALIZE_ALL");
+        const bool mat_all = env_flag("GGML_TPU_MATERIALIZE_ALL") || g_split_graphs.load(std::memory_order_relaxed);
         std::shared_ptr<Compiled> C;
         GraphKey key;
         {
@@ -647,7 +653,13 @@ static ggml_backend_buffer_type_t dev_buffer_type(ggml_backend_dev_t) { return b
 
 static bool dev_supports_op(ggml_backend_dev_t, const ggml_tensor * op) {
     const bool ok = supports_op(op);
-    if (!ok) keep_inputs_of(op);
+    if (!ok) {
+        keep_inputs_of(op);
+        if (!g_split_graphs.exchange(true)) {
+            GGML_LOG_WARN("ggml-tpu: %s (%s) runs on another backend; keeping every intermediate on the TPU from now on\n",
+                          ggml_op_desc(op), op->name);
+        }
+    }
     if (!ok && verbosity() > 0) {
         static std::mutex mu;
         static std::unordered_map<std::string, int> seen;
