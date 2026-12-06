@@ -28,6 +28,10 @@ public:
     V param(const Shape & sh, const std::string & et);
     // finish: returns full module text with the given results
     std::string finish(const std::vector<V> & results);
+    // parameter param_index may share device memory with result result_index (input donation: an in-place
+    // write such as the KV cache then updates the buffer instead of copying it into a new one)
+    void alias(size_t param_index, size_t result_index) { aliases_.emplace_back(param_index, result_index); }
+    size_t n_params() const { return params_.size(); }
 
     // constants
     V scalar(double val, const std::string & et);
@@ -53,6 +57,9 @@ public:
     V pad(const V & a, const V & padval, const Shape & lo, const Shape & hi);
     V concat(const std::vector<V> & xs, int dim);
     V dynamic_update_slice(const V & a, const V & upd, const std::vector<int64_t> & start);
+
+    // sort keys along dim, carrying payload (same shape); returns the sorted payload
+    V sort_payload(const V & keys, const V & payload, int64_t dim, bool descending);
 
     // reductions: kind is "add" / "maximum" / "minimum"
     V reduce(const V & a, const std::vector<int64_t> & dims, const char * kind);
@@ -90,6 +97,7 @@ private:
     std::string fresh();
     std::ostringstream body_;
     std::vector<V> params_;
+    std::vector<std::pair<size_t, size_t>> aliases_;
     int counter_ = 0;
 };
 

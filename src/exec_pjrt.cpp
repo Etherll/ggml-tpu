@@ -10,6 +10,8 @@
 #include "pjrt_c_api.h"
 
 #include <dlfcn.h>
+#include <glob.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstddef>
@@ -50,6 +52,24 @@ public:
         std::vector<std::string> cands;
         if (const char * p = getenv("GGML_TPU_LIBTPU")) cands.push_back(p);
         if (const char * p = getenv("TPU_LIBRARY_PATH")) cands.push_back(p);
+        // the libtpu wheel (pip install libtpu, or jax[tpu]) in the usual Python locations
+        for (const char * pat : {"/usr/local/lib/python3*/dist-packages/libtpu/libtpu.so",
+                                 "/usr/local/lib/python3*/site-packages/libtpu/libtpu.so",
+                                 "/usr/lib/python3*/dist-packages/libtpu/libtpu.so",
+                                 "~/.local/lib/python3*/site-packages/libtpu/libtpu.so",
+                                 "/opt/conda/lib/python3*/site-packages/libtpu/libtpu.so"}) {
+            std::string p = pat;
+            if (p[0] == '~') {
+                const char * home = getenv("HOME");
+                if (!home) continue;
+                p = home + p.substr(1);
+            }
+            glob_t g;
+            if (glob(p.c_str(), 0, nullptr, &g) == 0) {
+                for (size_t i = g.gl_pathc; i-- > 0;) cands.push_back(g.gl_pathv[i]);  // newest Python first
+            }
+            globfree(&g);
+        }
         cands.push_back("libtpu.so");
         std::string tried;
         for (auto & c : cands) {
@@ -76,6 +96,10 @@ public:
         require(offsetof(PJRT_Api, PJRT_Buffer_ToHostBuffer), "Buffer_ToHostBuffer");
         require(offsetof(PJRT_Api, PJRT_LoadedExecutable_Execute), "LoadedExecutable_Execute");
 
+        // libtpu asks the GCE metadata server for the TPU topology unless told not to; where that server does
+        // not answer (Colab, containers) every query times out after ~30 s. With the topology already in the
+        // environment (Colab sets TPU_ACCELERATOR_TYPE etc. for the notebook), skip the queries.
+        if (!getenv("TPU_SKIP_MDS_QUERY") && getenv("TPU_ACCELERATOR_TYPE")) setenv("TPU_SKIP_MDS_QUERY", "1", 0);
         if (has(offsetof(PJRT_Api, PJRT_Plugin_Initialize)) && api_->PJRT_Plugin_Initialize) {
             auto a = PJRT_ARGS(PJRT_Plugin_Initialize_Args);
             check(api_->PJRT_Plugin_Initialize(&a), "Plugin_Initialize");
@@ -107,8 +131,20 @@ public:
             check(api_->PJRT_Client_PlatformVersion(&v), "Client_PlatformVersion");
             platform_version_.assign(v.platform_version, v.platform_version_size);
         }
-        if (const char * d = getenv("GGML_TPU_CACHE_DIR")) {
-            if (*d && has(offsetof(PJRT_Api, PJRT_Executable_DeserializeAndLoad))) cache_dir_ = d;
+        // compiled programs persist across runs: GGML_TPU_CACHE_DIR, default ~/.cache/ggml-tpu/programs ("" disables)
+        {
+            std::string d;
+            if (const char * e = getenv("GGML_TPU_CACHE_DIR")) {
+                d = e;
+            } else if (const char * home = getenv("HOME")) {
+                d = std::string(home) + "/.cache/ggml-tpu/programs";
+                std::string acc;
+                for (const char * part : {"/.cache", "/.cache/ggml-tpu", "/.cache/ggml-tpu/programs"}) {
+                    acc = std::string(home) + part;
+                    mkdir(acc.c_str(), 0755);
+                }
+            }
+            if (!d.empty() && has(offsetof(PJRT_Api, PJRT_Executable_DeserializeAndLoad))) cache_dir_ = d;
         }
 
         if (const char * f = getenv("GGML_TPU_COMPILE_OPTIONS_FILE")) {

@@ -9,6 +9,8 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
+#include <functional>
+#include <thread>
 
 using hlo::Shape;
 using hlo::V;
@@ -23,35 +25,99 @@ static bool is_plain(ggml_type t) {
            t == GGML_TYPE_I64 || t == GGML_TYPE_I16 || t == GGML_TYPE_I8;
 }
 static bool is_float(ggml_type t) { return t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16; }
-static bool is_deq_quant(ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; }
+// any block-quantized type ggml can dequantize (Q4_0..Q8_K, the K and IQ quants, MXFP4, ...)
+static bool is_deq_quant(ggml_type t) {
+    if (is_plain(t)) return false;
+    const auto * tr = ggml_get_type_traits(t);
+    return tr && tr->to_float != nullptr && tr->blck_size > 1 && !ggml_needs_scale(t);
+}
+// the two types whose block layout the exact device formats (int8, packed) understand
+static bool exact_quant(ggml_type t) { return t == GGML_TYPE_Q4_0 || t == GGML_TYPE_Q8_0; }
 
-// How block-quantized weights (Q4_0, Q8_0) live on the device, GGML_TPU_QUANT:
-//   bf16 (default): dequantized to bf16 once, on upload (rounds most weights)
-//   int8:           two arrays, int8 codes and an f32 scale per 32-weight block; exact
-//   packed:         ggml's block bytes; dequantized exactly inside every program
-enum class QuantMode { BF16, INT8, PACKED };
+// How block-quantized weights live on the device, GGML_TPU_QUANT:
+//   int8c (default): int8 codes [.., M, K] plus one f32 scale per output row, requantized from ggml's
+//                    dequantized values on upload. Half the memory and memory traffic of bf16; the row scale
+//                    is applied to the matmul result, so the matrix unit reads the int8 codes directly.
+//   bf16:            dequantized to bf16 once, on upload (rounds most weights)
+//   int8:            Q4_0/Q8_0 only: int8 codes and an f32 scale per 32-weight block; exact
+//   packed:          Q4_0/Q8_0 only: ggml's block bytes; dequantized exactly inside every program
+// Types the int8/packed formats do not cover fall back to bf16.
+enum class QuantMode { BF16, INT8, PACKED, INT8C };
 static QuantMode quant_mode() {
     static const QuantMode m = [] {
         const char * e = getenv("GGML_TPU_QUANT");
         if (e && strcmp(e, "packed") == 0) return QuantMode::PACKED;
         if (e && strcmp(e, "int8") == 0) return QuantMode::INT8;
-        return QuantMode::BF16;
+        if (e && strcmp(e, "bf16") == 0) return QuantMode::BF16;
+        return QuantMode::INT8C;
     }();
     return m;
 }
 
-bool converted_on_upload(const ggml_tensor * t) { return is_deq_quant(t->type) && quant_mode() != QuantMode::PACKED; }
-static bool as_int8(const ggml_tensor * t) { return is_deq_quant(t->type) && quant_mode() == QuantMode::INT8; }
+static bool as_packed(const ggml_tensor * t) { return exact_quant(t->type) && quant_mode() == QuantMode::PACKED; }
+bool converted_on_upload(const ggml_tensor * t) { return is_deq_quant(t->type) && !as_packed(t); }
+static bool as_int8(const ggml_tensor * t) { return exact_quant(t->type) && quant_mode() == QuantMode::INT8; }
+static bool as_int8c(const ggml_tensor * t) { return is_deq_quant(t->type) && quant_mode() == QuantMode::INT8C; }
 
-int root_array_parts(const ggml_tensor * t) { return as_int8(t) ? 2 : 1; }
+int root_array_parts(const ggml_tensor * t) { return as_int8(t) || as_int8c(t) ? 2 : 1; }
+
+// split [0, rows) over the host's cores when the tensor is big enough to be worth it
+static void parallel_rows(int64_t rows, int64_t row_len, const std::function<void(int64_t, int64_t)> & fn) {
+    const int64_t total = rows * row_len;
+    int nt = (int) std::min<int64_t>(std::max(1u, std::thread::hardware_concurrency()), rows);
+    if (total < (1 << 20)) nt = 1;
+    if (nt <= 1) { fn(0, rows); return; }
+    std::vector<std::thread> th;
+    const int64_t per = (rows + nt - 1) / nt;
+    for (int i = 0; i < nt; i++) {
+        const int64_t r0 = i * per, r1 = std::min(rows, r0 + per);
+        if (r0 >= r1) break;
+        th.emplace_back(fn, r0, r1);
+    }
+    for (auto & x : th) x.join();
+}
 
 void to_device_parts(const ggml_tensor * t, const void * src, std::vector<std::vector<uint8_t>> & out) {
     const int64_t n = ggml_nelements(t);
+    if (as_int8c(t)) {
+        // per row: dequantize with ggml, then symmetric int8 with scale = max|w| / 127
+        const int64_t K = t->ne[0], rows = n / K;
+        const size_t rb = ggml_row_size(t->type, K);
+        out.assign(2, {});
+        out[0].resize(n);
+        out[1].resize(rows * sizeof(float));
+        int8_t * codes = (int8_t *) out[0].data();
+        float * scales = (float *) out[1].data();
+        const auto * tr = ggml_get_type_traits(t->type);
+        auto work = [&](int64_t r0, int64_t r1) {
+            std::vector<float> f(K);
+            for (int64_t r = r0; r < r1; r++) {
+                tr->to_float((const uint8_t *) src + r * rb, f.data(), K);
+                float amax = 0.0f;
+                for (int64_t k = 0; k < K; k++) amax = std::max(amax, std::fabs(f[k]));
+                const float s = amax / 127.0f;
+                const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                scales[r] = s;
+                int8_t * c = codes + r * K;
+                for (int64_t k = 0; k < K; k++) c[k] = (int8_t) std::lrintf(std::min(127.0f, std::max(-127.0f, f[k] * inv)));
+            }
+        };
+        parallel_rows(rows, K, work);
+        return;
+    }
     if (!as_int8(t)) {
-        std::vector<float> f(n);
-        ggml_get_type_traits(t->type)->to_float(src, f.data(), n);
+        const int64_t K = t->ne[0], rows = n / K;
+        const size_t rb = ggml_row_size(t->type, K);
         out.assign(1, std::vector<uint8_t>(n * sizeof(ggml_bf16_t)));
-        ggml_fp32_to_bf16_row(f.data(), (ggml_bf16_t *) out[0].data(), n);
+        ggml_bf16_t * dst = (ggml_bf16_t *) out[0].data();
+        const auto * tr = ggml_get_type_traits(t->type);
+        parallel_rows(rows, K, [&](int64_t r0, int64_t r1) {
+            std::vector<float> f(K);
+            for (int64_t r = r0; r < r1; r++) {
+                tr->to_float((const uint8_t *) src + r * rb, f.data(), K);
+                ggml_fp32_to_bf16_row(f.data(), dst + r * K, K);
+            }
+        });
         return;
     }
     // block layouts (ggml-common.h): Q4_0 = {f16 d; u8 qs[16]}, low nibbles are weights 0..15;
@@ -105,6 +171,16 @@ static std::string et_of(ggml_type t) {
 static Shape shape4(const ggml_tensor * t) { return {t->ne[3], t->ne[2], t->ne[1], t->ne[0]}; }
 
 void root_array_desc(const ggml_tensor * t, int part, Shape & sh, std::string & et) {
+    if (as_int8c(t)) {
+        if (part == 0) {
+            sh = shape4(t);
+            et = "i8";
+        } else {
+            sh = {t->ne[3], t->ne[2], t->ne[1], 1};
+            et = "f32";
+        }
+        return;
+    }
     if (as_int8(t)) {
         // column-major (K before M): the layout the TPU's int8 matrix multiply wants, so XLA does not
         // transpose every weight in every program
@@ -216,6 +292,7 @@ bool supports_op(const ggml_tensor * op) {
                 case GGML_UNARY_OP_HARDSIGMOID:
                 case GGML_UNARY_OP_EXP:
                 case GGML_UNARY_OP_GELU_ERF:
+                case GGML_UNARY_OP_SOFTPLUS:
                     return true;
                 default:
                     return false;
@@ -228,14 +305,26 @@ bool supports_op(const ggml_tensor * op) {
                 case GGML_GLU_OP_SWIGLU:
                 case GGML_GLU_OP_GEGLU_ERF:
                 case GGML_GLU_OP_GEGLU_QUICK:
+                case GGML_GLU_OP_SWIGLU_OAI:
                     return true;
                 default:
                     return false;
             }
-        case GGML_OP_SOFT_MAX: {
-            float max_bias;
-            memcpy(&max_bias, (const float *) op->op_params + 1, sizeof(float));
-            return f(s0) && (!s1 || f(s1)) && !op->src[2] && max_bias == 0.0f && op->type == GGML_TYPE_F32;
+        case GGML_OP_SOFT_MAX:
+            // optional mask (src1, broadcast over rows/heads), ALiBi (max_bias), attention sinks (src2)
+            return f(s0) && (!s1 || f(s1)) && (!op->src[2] || op->src[2]->type == GGML_TYPE_F32) && op->type == GGML_TYPE_F32;
+        case GGML_OP_FLASH_ATTN_EXT: {
+            // src: 0 q, 1 k, 2 v, 3 mask, 4 sinks, 5 kv_rows (per-stream K/V row lists), 6 bias + 7 bias_idxs
+            // (indexed additive bias); op_params[4] (n_kv_max) is only a hint
+            const ggml_tensor * k = op->src[1], * v = op->src[2], * m = op->src[3], * snk = op->src[4];
+            const ggml_tensor * rows = op->src[5], * bias = op->src[6], * bidx = op->src[7];
+            for (int i = 8; i < GGML_MAX_SRC; i++) if (op->src[i]) return false;
+            if ((bias == nullptr) != (bidx == nullptr)) return false;
+            if (rows && (rows->type != GGML_TYPE_I32 || rows->ne[1] != s0->ne[3] || k->ne[3] != 1)) return false;
+            if (bias && (bias->type != GGML_TYPE_F32 || bidx->type != GGML_TYPE_I32 || !m)) return false;
+            return s0->type == GGML_TYPE_F32 && f(k) && f(v) && (!m || f(m)) && (!snk || snk->type == GGML_TYPE_F32) &&
+                   op->type == GGML_TYPE_F32 && s0->ne[2] % k->ne[2] == 0 && k->ne[2] == v->ne[2] &&
+                   (!m || (s0->ne[2] % m->ne[2] == 0 && s0->ne[3] % m->ne[3] == 0));
         }
         case GGML_OP_ROPE: {
             const int mode = ((const int32_t *) op->op_params)[2];
@@ -244,6 +333,8 @@ bool supports_op(const ggml_tensor * op) {
                    (!op->src[2] || op->src[2]->type == GGML_TYPE_F32);
         }
         case GGML_OP_MUL_MAT:
+            // no scale tensors (mul_mat_ext: src2/src3)
+            for (int i = 2; i < GGML_MAX_SRC; i++) if (op->src[i]) return false;
             return (is_float(s0->type) || is_deq_quant(s0->type)) && f(s1) && op->type == GGML_TYPE_F32;
         case GGML_OP_GET_ROWS:
             return (is_float(s0->type) || s0->type == GGML_TYPE_I32 || is_deq_quant(s0->type)) &&
@@ -258,6 +349,23 @@ bool supports_op(const ggml_tensor * op) {
             return s0->type == op->type && s1->type == op->type && is_plain(op->type);
         case GGML_OP_PAD:
             return f(s0) && is_float(op->type) && ggml_get_op_params_i32(op, 8) == 0;
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K:
+            return f(s0) && op->type == GGML_TYPE_I32;
+        case GGML_OP_REPEAT:
+            return ((f(s0) && is_float(op->type)) || (s0->type == op->type && is_plain(op->type))) && ggml_can_repeat(s0, op);
+        case GGML_OP_FILL:
+            return is_float(op->type);
+        case GGML_OP_ADD_ID:
+            return f(s0) && f(s1) && op->src[2]->type == GGML_TYPE_I32 && is_float(op->type);
+        case GGML_OP_MUL_MAT_ID: {
+            // as [K, M, E] (whole expert tensor), b [K, Ub, T], ids [U, T]; no per-expert scale tensors
+            const ggml_tensor * ids = op->src[2];
+            if (op->src[3] || op->src[4] || ids->type != GGML_TYPE_I32 || !f(s1) || op->type != GGML_TYPE_F32) return false;
+            if (s0 != root_of(s0) || s0->ne[3] != 1) return false;
+            if (as_int8(s0) || as_packed(s0)) return false;
+            return is_float(s0->type) || is_deq_quant(s0->type);
+        }
         default:
             return false;
     }
@@ -277,8 +385,9 @@ struct Dim {
 class Lowerer {
 public:
     Lowerer(bool mat_all, const std::unordered_set<const ggml_tensor *> & keep) : mat_all_(mat_all), keep_(keep) {
+        // DEFAULT: bf16 operands with f32 accumulation on the matrix unit (what JAX does); HIGHEST: f32 throughout
         const char * p = getenv("GGML_TPU_PRECISION");
-        prec_ = p ? p : "HIGHEST";
+        prec_ = p ? p : "DEFAULT";
     }
 
     Lowered run(const ggml_cgraph * g);
@@ -308,9 +417,14 @@ private:
         Shape sh;
         std::string et;
         root_array_desc(r, 0, sh, et);
+        param_idx_[r] = b_.n_params();
         V p = b_.param(sh, et);
         params_.push_back(r);
-        if (root_array_parts(r) == 2) {
+        if (as_int8c(r)) {
+            // int8c: codes [.., M, K] i8 and row scales [.., M, 1] f32
+            root_array_desc(r, 1, sh, et);
+            scaleval_[r] = b_.param(sh, et);
+        } else if (root_array_parts(r) == 2) {
             // int8 mode: keep the column-major arrays for matmuls, expose row-major views otherwise
             root_array_desc(r, 1, sh, et);
             V sp = b_.param(sh, et);
@@ -323,6 +437,7 @@ private:
     }
 
     std::unordered_map<const ggml_tensor *, std::pair<V, V>> colmajor_;  // int8 roots: codes, scales [.., K|nb, M]
+    std::unordered_map<const ggml_tensor *, size_t>          param_idx_; // root -> index of its first parameter
 
     // whole int8-mode weight dequantized exactly, column-major [a3, a2, K, M] f32
     V int8_weight_kxm(const ggml_tensor * R) {
@@ -336,13 +451,14 @@ private:
         return b_.reshape(b_.mul(c, s5), {R->ne[3], R->ne[2], K, M});
     }
 
-    // per-block scales of an int8-mode tensor (or a row view of one), [ne3, ne2, ne1, ne0/32]
+    // per-block scales of an int8-mode tensor (or a row view of one), [ne3, ne2, ne1, ne0/32];
+    // int8c: per-row scales [ne3, ne2, ne1, 1]
     V scales_of(const ggml_tensor * t) {
         const ggml_tensor * R = root_of(t);
         rootvalue(R);
         V S = scaleval_.at(R);
         if (t == R) return S;
-        return row_view(S, R, t, R->ne[0] / 32);
+        return row_view(S, R, t, as_int8c(R) ? 1 : R->ne[0] / 32);
     }
 
     // view of whole rows of a block-quantized root whose device array has row width w
@@ -690,8 +806,9 @@ private:
     // value of a float-or-quant tensor as f32 in shape4
     V f32_value(const ggml_tensor * t) {
         V v = value(t);
+        if (as_int8c(root_of(t))) return b_.mul(f32(v), b_.bcast_to(scales_of(t), v.sh));
         if (as_int8(t)) return apply_scales(v, scales_of(t));
-        if (is_deq_quant(t->type) && !converted_on_upload(root_of(t))) return dequant(v, t->type, t->ne[0]);
+        if (as_packed(root_of(t))) return dequant(v, t->type, t->ne[0]);
         return f32(v);
     }
 
@@ -700,7 +817,10 @@ private:
     V op_rope(const ggml_tensor * X);
     V op_get_rows(const ggml_tensor * X);
     V op_set_rows(const ggml_tensor * X);
+    V op_mul_mat_id(const ggml_tensor * X);
     V op_soft_max(const ggml_tensor * X);
+    V op_flash_attn(const ggml_tensor * X);
+    V softmax_last(const V & x, const V * sink, int head_dim);
     V op_glu(const ggml_tensor * X);
     V op_unary(const ggml_tensor * X);
 };
@@ -734,6 +854,26 @@ V Lowerer::op_mul_mat(const ggml_tensor * X) {
         V Sb = b_.broadcast_in_dim(S, {b3, b2, nb, N, M}, {0, 1, 2, 4});
         return b_.reduce(b_.mul(part, Sb), {2}, "add");
     }
+    if (as_int8c(root_of(a))) {
+        // y[n, m] = s[m] * sum_k x[n, k] q[m, k]: the matrix unit reads the int8 codes, the row scale is applied
+        // to the (much smaller) result
+        const bool lowp = prec_ != "HIGHEST";
+        V Q = b_.convert(value(a), lowp ? "bf16" : "f32");  // [a3, a2, M, K]
+        V S = scales_of(a);                                   // [a3, a2, M, 1]
+        V B = f32(value(bt));                                 // [b3, b2, N, K]
+        if (lowp) B = b_.convert(B, "bf16");
+        const int64_t M = a->ne[1], N = bt->ne[1];
+        const int64_t r2 = bt->ne[2] / a->ne[2], r3 = bt->ne[3] / a->ne[3];
+        if (r2 > 1 || r3 > 1) {
+            Q = b_.reshape(b_.broadcast_in_dim(Q, {a->ne[3], r3, a->ne[2], r2, M, a->ne[0]}, {0, 2, 4, 5}),
+                           {bt->ne[3], bt->ne[2], M, a->ne[0]});
+            S = b_.reshape(b_.broadcast_in_dim(S, {a->ne[3], r3, a->ne[2], r2, M, 1}, {0, 2, 4, 5}),
+                           {bt->ne[3], bt->ne[2], M, 1});
+        }
+        V Y = b_.dot_general(B, Q, {0, 1}, {0, 1}, {3}, {3}, "f32", prec_.c_str());  // [b3, b2, N, M]
+        V Sr = b_.reshape(S, {S.sh[0], S.sh[1], 1, M});
+        return b_.mul(Y, b_.broadcast_in_dim(Sr, {Y.sh[0], Y.sh[1], N, M}, {0, 1, 2, 3}));
+    }
     if (as_int8(a) && a == root_of(a)) {
         // whole int8-mode weight: use the column-major device arrays directly
         V W = int8_weight_kxm(a);                                   // [a3, a2, K, M] f32
@@ -766,6 +906,62 @@ V Lowerer::op_mul_mat(const ggml_tensor * X) {
     return b_.dot_general(B, A, {0, 1}, {0, 1}, {3}, {3}, "f32", prec_.c_str());
 }
 
+// mul_mat_id: as [K, M, E], b [K, Ub, T], ids [U, T] -> [M, U, T]: token t, slot u uses expert ids[u, t] and
+// input row b[:, u % Ub, t]. Few rows (decode): gather the selected experts' weights. Many rows (prompt): run
+// every expert on every row and pick the results, which reads each expert once (in row chunks that bound the
+// intermediate).
+V Lowerer::op_mul_mat_id(const ggml_tensor * X) {
+    const ggml_tensor * as = X->src[0], * bt = X->src[1], * ids = X->src[2];
+    const int64_t K = as->ne[0], M = as->ne[1], E = as->ne[2];
+    const int64_t Ub = bt->ne[1], T = bt->ne[2], U = ids->ne[0];
+    const bool lowp = prec_ != "HIGHEST";
+    const std::string cet = lowp ? "bf16" : "f32";
+    const bool i8c = as_int8c(as);
+
+    V W = b_.reshape(value(as), {E, M, K});  // codes (int8c), bf16 (dequantized) or float
+    V Sc;
+    if (i8c) Sc = b_.reshape(scales_of(as), {E, M});
+    W = b_.convert(W, cet);
+    V Bv = b_.convert(b_.reshape(f32(value(bt)), {T, Ub, K}), cet);
+    V Iraw = b_.reshape(value(ids), {T, U});  // -1 = skipped slot: its output row is 0
+    V I = b_.clamp(b_.scalar(0, "i32"), Iraw, b_.scalar((double) (E - 1), "i32"));
+
+    const bool gather_w = T * U <= 2 * E;
+    const int64_t budget = (int64_t) 1 << 27;  // elements per chunk intermediate
+    int64_t tc = gather_w ? std::max<int64_t>(1, budget / std::max<int64_t>(1, U * M * K)) : std::max<int64_t>(1, budget / std::max<int64_t>(1, Ub * E * M));
+    tc = std::min(tc, T);
+    std::vector<V> parts;
+    for (int64_t t0 = 0; t0 < T; t0 += tc) {
+        const int64_t n = std::min(tc, T - t0);
+        V Ic = b_.slice(I, {t0, 0}, {t0 + n, U});
+        V Bc = b_.slice(Bv, {t0, 0, 0}, {t0 + n, Ub, K});
+        if (Ub != U) Bc = tile(Bc, {n, U, K});  // ggml: row u reads b[:, u % Ub]
+        V Y;
+        if (gather_w) {
+            V I3 = b_.reshape(Ic, {n, U, 1});
+            V Wg = b_.gather(W, I3, {n, U, M, K}, {2, 3}, {0}, {0}, 2, {1, M, K});
+            Y = b_.dot_general(Bc, Wg, {0, 1}, {0, 1}, {2}, {3}, "f32", prec_.c_str());  // [n, U, M]
+            if (i8c) Y = b_.mul(Y, b_.gather(Sc, I3, {n, U, M}, {2}, {0}, {0}, 2, {1, M}));
+        } else {
+            V Bu = b_.slice(Bv, {t0, 0, 0}, {t0 + n, Ub, K});                               // [n, Ub, K]
+            V Ya = b_.dot_general(Bu, W, {}, {}, {2}, {2}, "f32", prec_.c_str());         // [n, Ub, E, M]
+            if (i8c) Ya = b_.mul(Ya, b_.broadcast_in_dim(Sc, Ya.sh, {2, 3}));
+            // pick [t, u % Ub, ids[t, u], :]
+            V tt = b_.iota({n, U, 1}, 0, "i32");
+            V uu = b_.iota({n, U, 1}, 1, "i32");
+            if (Ub == 1) uu = b_.splat(0, {n, U, 1}, "i32");
+            else if (Ub != U) uu = b_.binary("remainder", uu, b_.splat((double) Ub, {n, U, 1}, "i32"));
+            V idx = b_.concat({tt, uu, b_.reshape(Ic, {n, U, 1})}, 2);
+            Y = b_.gather(Ya, idx, {n, U, M}, {2}, {0, 1, 2}, {0, 1, 2}, 2, {1, 1, 1, M});
+        }
+        parts.push_back(Y);
+    }
+    V out = parts.size() == 1 ? parts[0] : b_.concat(parts, 0);
+    V valid = b_.broadcast_in_dim(b_.compare("GE", Iraw, b_.splat(0, {T, U}, "i32")), {T, U, M}, {0, 1});
+    out = b_.select(valid, out, b_.splat(0, {T, U, M}, "f32"));
+    return b_.reshape(out, {1, T, U, M});
+}
+
 V Lowerer::op_rope(const ggml_tensor * X) {
     const ggml_tensor * s0 = X->src[0];
     const int32_t * ip = (const int32_t *) X->op_params;
@@ -783,7 +979,7 @@ V Lowerer::op_rope(const ggml_tensor * X) {
     const int64_t K = n_dims / 2;
 
     float corr_dims[2];
-    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, corr_dims);
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow, ggml_rope_get_truncate(X), corr_dims);
     const float theta_scale = powf(freq_base, -2.0f / n_dims);
     float mscale = attn_factor;
     if (ext_factor != 0.0f) mscale *= 1.0f + 0.1f * logf(1.0f / freq_scale);
@@ -858,13 +1054,18 @@ V Lowerer::op_get_rows(const ggml_tensor * X) {
     const int64_t w = A.sh[3];
     Shape out = {ix->ne[2], ix->ne[1], ix->ne[0], w};
     V g = b_.gather(A, idx, out, {3}, {0, 1, 2}, {0, 1, 2}, 3, {1, 1, 1, w});
+    if (as_int8c(root_of(a))) {
+        V S = scales_of(a);
+        V gs = b_.gather(S, idx, {ix->ne[2], ix->ne[1], ix->ne[0], 1}, {3}, {0, 1, 2}, {0, 1, 2}, 3, {1, 1, 1, 1});
+        return b_.mul(f32(g), b_.bcast_to(gs, out));
+    }
     if (as_int8(a)) {
         V S = scales_of(a);
         const int64_t nb = S.sh[3];
         V gs = b_.gather(S, idx, {ix->ne[2], ix->ne[1], ix->ne[0], nb}, {3}, {0, 1, 2}, {0, 1, 2}, 3, {1, 1, 1, nb});
         return apply_scales(g, gs);
     }
-    if (is_deq_quant(a->type) && !converted_on_upload(root_of(a))) return dequant(g, a->type, a->ne[0]);
+    if (as_packed(root_of(a))) return dequant(g, a->type, a->ne[0]);
     return g;
 }
 
@@ -885,22 +1086,137 @@ V Lowerer::op_set_rows(const ggml_tensor * X) {
     return b_.scatter(D, idx, S, {3}, {0, 1, 2}, {0, 1, 2}, 3);
 }
 
+// ALiBi slope per head (ggml_compute_forward_soft_max_f32): [n_head]
+static std::vector<float> alibi_slopes(int64_t n_head, float max_bias) {
+    std::vector<float> s(n_head, 1.0f);
+    if (max_bias <= 0.0f) return s;
+    const uint32_t n_head_log2 = 1u << (uint32_t) floor(log2((double) n_head));
+    const float m0 = powf(2.0f, -(max_bias) / n_head_log2);
+    const float m1 = powf(2.0f, -(max_bias / 2.0f) / n_head_log2);
+    for (int64_t h = 0; h < n_head; h++) {
+        s[h] = h < (int64_t) n_head_log2 ? powf(m0, (float) (h + 1)) : powf(m1, (float) (2 * (h - n_head_log2) + 1));
+    }
+    return s;
+}
+
+// softmax over the last dim of x [.., H, N, L]; sink: optional per-head logit [H] that joins the
+// normalization but contributes no value (attention sinks)
+V Lowerer::softmax_last(const V & x, const V * sink, int head_dim) {
+    // a row with every logit at -inf (fully masked) gives 0, as on the CPU, not NaN
+    Shape s1 = x.sh;
+    s1.back() = 1;
+    V mx = b_.max(reduce_last(x, "maximum"), b_.splat(-3.0e38, s1, "f32"));  // [.., 1]
+    V sk;
+    if (sink) {
+        std::vector<int64_t> d = {(int64_t) head_dim};
+        sk = b_.broadcast_in_dim(*sink, mx.sh, d);
+        mx = b_.max(mx, sk);
+    }
+    V e = b_.unary("exponential", b_.sub(x, b_.bcast_to(mx, x.sh)));
+    V s = reduce_last(e, "add");
+    if (sink) s = b_.add(s, b_.unary("exponential", b_.sub(sk, mx)));
+    s = b_.select(b_.compare("EQ", s, b_.splat(0, s.sh, s.et)), b_.splat(1, s.sh, s.et), s);
+    return b_.div(e, b_.bcast_to(s, x.sh));
+}
+
 V Lowerer::op_soft_max(const ggml_tensor * X) {
     float scale, max_bias;
     memcpy(&scale, (const float *) X->op_params + 0, 4);
     memcpy(&max_bias, (const float *) X->op_params + 1, 4);
-    V x = f32(value(X->src[0]));
+    V x = f32(value(X->src[0]));  // [ne3, ne2 (heads), ne1 (rows), ne0]
     if (scale != 1.0f) x = b_.mul_s(x, scale);
     if (X->src[1]) {
         const ggml_tensor * m = X->src[1];
         V mv = f32(value(m));
         mv = b_.slice(mv, {0, 0, 0, 0}, {m->ne[3], m->ne[2], X->ne[1], m->ne[0]});
-        x = b_.add(x, tile(mv, x.sh));
+        mv = tile(mv, x.sh);
+        if (max_bias > 0.0f) {
+            V sl = b_.dense_f32(alibi_slopes(X->ne[2], max_bias), {X->ne[2]});
+            mv = b_.mul(mv, b_.broadcast_in_dim(sl, x.sh, {1}));
+        }
+        x = b_.add(x, mv);
     }
-    V mx = b_.bcast_to(reduce_last(x, "maximum"), x.sh);
-    V e = b_.unary("exponential", b_.sub(x, mx));
-    V s = b_.bcast_to(reduce_last(e, "add"), x.sh);
-    return b_.div(e, s);
+    if (X->src[2]) {
+        V sk = b_.reshape(f32(value(X->src[2])), {X->src[2]->ne[0]});
+        return softmax_last(x, &sk, 1);
+    }
+    return softmax_last(x, nullptr, 0);
+}
+
+// ggml_flash_attn_ext: q [D, N, H, B], k [D, L, Hkv, B], v [Dv, L, Hkv, B], mask [L, Npad, Hm, Bm], sinks [H]
+// -> [Dv, H, N, B] (note: heads and tokens swapped)
+V Lowerer::op_flash_attn(const ggml_tensor * X) {
+    const ggml_tensor * q = X->src[0], * k = X->src[1], * v = X->src[2], * m = X->src[3], * snk = X->src[4];
+    float scale, max_bias, softcap;
+    memcpy(&scale, (const float *) X->op_params + 0, 4);
+    memcpy(&max_bias, (const float *) X->op_params + 1, 4);
+    memcpy(&softcap, (const float *) X->op_params + 2, 4);
+    const int64_t D = q->ne[0], N = q->ne[1], H = q->ne[2], B = q->ne[3];
+    const int64_t L = k->ne[1], Hkv = k->ne[2], Dv = v->ne[0], G = H / Hkv;
+    const bool lowp = prec_ != "HIGHEST";
+    const std::string cet = lowp ? "bf16" : "f32";
+
+    V Q = b_.convert(value(q), cet);  // [B, H, N, D]
+    V K = b_.convert(value(k), cet);  // [Bk, Hkv, L, D]
+    V Vv = b_.convert(value(v), cet); // [Bk, Hkv, L, Dv]
+    int64_t Lr = L;
+    if (const ggml_tensor * rows = X->src[5]) {
+        // stream b attends to cache rows rows[b, 0..Lr) (-1 = padding, masked): gather them from the shared cache
+        Lr = rows->ne[0];
+        V R = b_.reshape(value(rows), {B, Lr});
+        R = b_.clamp(b_.scalar(0, "i32"), R, b_.scalar((double) (L - 1), "i32"));
+        V I = b_.reshape(R, {B, Lr, 1});
+        auto take = [&](const V & C, int64_t d) {
+            V C3 = b_.reshape(C, {Hkv, L, d});
+            V g = b_.gather(C3, I, {B, Lr, Hkv, d}, {2, 3}, {1}, {1}, 2, {Hkv, 1, d});
+            return b_.transpose(g, {0, 2, 1, 3});  // [B, Hkv, Lr, d]
+        };
+        K = take(K, D);
+        Vv = take(Vv, Dv);
+    } else if (k->ne[3] != B) {
+        K = tile(K, {B, Hkv, L, D});
+        Vv = tile(Vv, {B, Hkv, L, Dv});
+    }
+    // fold the scale into Q (cheaper than scaling the [.., N, L] scores)
+    Q = b_.reshape(Q, {B, Hkv, G, N, D});
+    V S = b_.dot_general(Q, K, {0, 1}, {0, 1}, {4}, {3}, "f32", prec_.c_str());  // [B, Hkv, G, N, L]
+    S = b_.mul_s(S, scale);
+    if (softcap != 0.0f) S = b_.mul_s(b_.unary("tanh", b_.mul_s(S, 1.0 / softcap)), softcap);
+    S = b_.reshape(S, {B, H, N, Lr});
+    if (m) {
+        V mv = f32(value(m));  // [Bm, Hm, Npad, Lr]
+        mv = b_.slice(mv, {0, 0, 0, 0}, {m->ne[3], m->ne[2], N, Lr});
+        mv = tile(mv, {B, H, N, Lr});
+        if (max_bias > 0.0f) {
+            V sl = b_.dense_f32(alibi_slopes(H, max_bias), {H});
+            mv = b_.mul(mv, b_.broadcast_in_dim(sl, {B, H, N, Lr}, {1}));
+        }
+        S = b_.add(S, mv);
+    }
+    if (const ggml_tensor * bias = X->src[6]) {
+        // mask[key, query] += bias[bias_idxs[key, query], head, query]; bias [nbins, H, N*B], idxs [Lr, N*B]
+        const ggml_tensor * bidx = X->src[7];
+        const int64_t nbins = bias->ne[0], NQ = N * B;
+        V Bv = b_.reshape(f32(value(bias)), {NQ, H, nbins});
+        V Ix = b_.reshape(value(bidx), {NQ, Lr});
+        Ix = b_.clamp(b_.scalar(0, "i32"), Ix, b_.scalar((double) (nbins - 1), "i32"));
+        V qi = b_.iota({NQ, Lr, 1}, 0, "i32");
+        V idx = b_.concat({qi, b_.reshape(Ix, {NQ, Lr, 1})}, 2);  // (query, bin)
+        V g = b_.gather(Bv, idx, {NQ, Lr, H}, {2}, {0, 2}, {0, 2}, 2, {1, H, 1});  // [NQ, Lr, H]
+        g = b_.reshape(b_.transpose(g, {0, 2, 1}), {B, N, H, Lr});
+        S = b_.add(S, b_.transpose(g, {0, 2, 1, 3}));
+    }
+    V P;
+    if (snk) {
+        V sk = b_.reshape(f32(value(snk)), {H});
+        P = softmax_last(S, &sk, 1);
+    } else {
+        P = softmax_last(S, nullptr, 0);
+    }
+    P = b_.reshape(b_.convert(P, cet), {B, Hkv, G, N, Lr});
+    V O = b_.dot_general(P, Vv, {0, 1}, {0, 1}, {4}, {2}, "f32", prec_.c_str());  // [B, Hkv, G, N, Dv]
+    O = b_.reshape(O, {B, H, N, Dv});
+    return b_.transpose(O, {0, 2, 1, 3});  // [B, N, H, Dv] = shape4 of [Dv, H, N, B]
 }
 
 V Lowerer::op_glu(const ggml_tensor * X) {
@@ -923,6 +1239,13 @@ V Lowerer::op_glu(const ggml_tensor * X) {
         case GGML_GLU_OP_SWIGLU:      act = act_silu(a); break;
         case GGML_GLU_OP_GEGLU_ERF:   act = act_gelu_erf(a); break;
         case GGML_GLU_OP_GEGLU_QUICK: act = act_gelu_quick(a); break;
+        case GGML_GLU_OP_SWIGLU_OAI: {
+            // gpt-oss: x = min(x, limit), g = clamp(g, -limit, limit), x * sigmoid(alpha x) * (g + 1)
+            const float alpha = ggml_get_op_params_f32(X, 2), limit = ggml_get_op_params_f32(X, 3);
+            V xa = b_.min(a, b_.splat(limit, a.sh, a.et));
+            V gc = b_.clamp(b_.scalar(-limit, "f32"), g, b_.scalar(limit, "f32"));
+            return b_.mul(b_.mul(xa, b_.unary("logistic", b_.mul_s(xa, alpha))), b_.add_s(gc, 1.0));
+        }
         default: throw std::runtime_error("ggml-tpu: unsupported glu op");
     }
     return b_.mul(act, g);
@@ -955,6 +1278,11 @@ V Lowerer::op_unary(const ggml_tensor * X) {
         }
         case GGML_UNARY_OP_EXP:         return b_.unary("exponential", x);
         case GGML_UNARY_OP_GELU_ERF:    return act_gelu_erf(x);
+        case GGML_UNARY_OP_SOFTPLUS: {
+            // max(x, 0) + log1p(exp(-|x|)): no overflow for large |x|
+            V z = b_.splat(0, x.sh, x.et);
+            return b_.add(b_.max(x, z), b_.unary("log_plus_one", b_.unary("exponential", b_.unary("negate", b_.unary("abs", x)))));
+        }
         default: throw std::runtime_error("ggml-tpu: unsupported unary op");
     }
 }
@@ -1013,10 +1341,36 @@ V Lowerer::compute(const ggml_tensor * X) {
         case GGML_OP_UNARY:    return op_unary(X);
         case GGML_OP_GLU:      return op_glu(X);
         case GGML_OP_SOFT_MAX: return op_soft_max(X);
+        case GGML_OP_FLASH_ATTN_EXT: return op_flash_attn(X);
         case GGML_OP_ROPE:     return op_rope(X);
         case GGML_OP_MUL_MAT:  return op_mul_mat(X);
         case GGML_OP_GET_ROWS: return op_get_rows(X);
         case GGML_OP_SET_ROWS: return op_set_rows(X);
+        case GGML_OP_MUL_MAT_ID: return op_mul_mat_id(X);
+        case GGML_OP_ARGSORT:
+        case GGML_OP_TOP_K: {
+            V x = f32(value(X->src[0]));
+            V io = b_.iota(x.sh, 3, "i32");
+            const bool desc = X->op == GGML_OP_TOP_K || ggml_get_op_params_i32(X, 0) == GGML_SORT_ORDER_DESC;
+            V idx = b_.sort_payload(x, io, 3, desc);
+            if (X->op == GGML_OP_TOP_K) idx = b_.slice(idx, {0, 0, 0, 0}, {x.sh[0], x.sh[1], x.sh[2], X->ne[0]});
+            return idx;
+        }
+        case GGML_OP_REPEAT: return tile(b_.convert(value(X->src[0]), oet), shape4(X));
+        case GGML_OP_FILL:   return b_.splat(ggml_get_op_params_f32(X, 0), shape4(X), "f32");
+        case GGML_OP_ADD_ID: {
+            // dst[i0, i1, i2] = a[i0, i1, i2] + b[i0, ids[i1, i2]]
+            const ggml_tensor * a = X->src[0], * bb = X->src[1], * ids = X->src[2];
+            V A = f32(value(a));                                              // [a3, a2, a1, a0]
+            V Bm = b_.reshape(f32(value(bb)), {bb->ne[1], bb->ne[0]});       // [n_as, a0]
+            V Ir = b_.reshape(value(ids), {a->ne[2], a->ne[1], 1});  // -1: no bias for that row
+            V I = b_.clamp(b_.scalar(0, "i32"), Ir, b_.scalar((double) (bb->ne[1] - 1), "i32"));
+            const Shape gs = {a->ne[2], a->ne[1], a->ne[0]};
+            V g = b_.gather(Bm, I, gs, {2}, {0}, {0}, 2, {1, a->ne[0]});
+            V valid = b_.broadcast_in_dim(b_.reshape(b_.compare("GE", Ir, b_.splat(0, Ir.sh, "i32")), {a->ne[2], a->ne[1]}), gs, {0, 1});
+            g = b_.select(valid, g, b_.splat(0, gs, "f32"));
+            return b_.add(A, b_.reshape(g, A.sh));
+        }
         case GGML_OP_CPY:
         case GGML_OP_DUP:
         case GGML_OP_CONT: {
@@ -1092,6 +1446,15 @@ Lowered Lowerer::run(const ggml_cgraph * g) {
 
     std::vector<V> results;
     for (auto * R : out.outputs) results.push_back(rootval_.at(R));
+    // donate the old contents of roots written in place (KV cache): XLA updates the buffer where it is
+    static const bool donate = [] { const char * e = getenv("GGML_TPU_DONATE"); return !e || strcmp(e, "0") != 0; }();
+    if (donate) {
+        for (size_t j = 0; j < out.outputs.size(); j++) {
+            const ggml_tensor * R = out.outputs[j];
+            auto it = param_idx_.find(R);
+            if (it != param_idx_.end() && written_set_.count(R) && root_array_parts(R) == 1) b_.alias(it->second, j);
+        }
+    }
     out.params = params_;
     out.mlir = b_.finish(results);
     return out;

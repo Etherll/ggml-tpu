@@ -345,26 +345,44 @@ static void keep_inputs_of(const ggml_tensor * op) {
 }
 
 // Everything the lowering reads from a graph, so equal fingerprints lower to the same program
-// with the same parameter and output tensors.
-static void fp_tensor(std::string & k, const ggml_tensor * t) {
-    auto put = [&](const void * p, size_t n) { k.append((const char *) p, n); };
-    put(&t, sizeof(t));
-    put(&t->type, sizeof(t->type));
-    put(&t->op, sizeof(t->op));
-    put(&t->flags, sizeof(t->flags));
-    put(t->ne, sizeof(t->ne));
-    put(t->nb, sizeof(t->nb));
-    put(&t->view_src, sizeof(t->view_src));
-    put(&t->view_offs, sizeof(t->view_offs));
-    put(&t->data, sizeof(t->data));
-    put(&t->buffer, sizeof(t->buffer));
-    put(t->op_params, sizeof(t->op_params));
-    for (int i = 0; i < GGML_MAX_SRC; i++) put(&t->src[i], sizeof(t->src[i]));
+// with the same parameter and output tensors. Hashed as it is read (two independent 64-bit streams)
+// instead of concatenated: the graph of a 4B model is ~1 MB of fields per token.
+struct GraphKey {
+    uint64_t a = 0x9E3779B97F4A7C15ull, b = 0xC2B2AE3D27D4EB4Full;
+    uint64_t n = 0;
+    bool operator==(const GraphKey & o) const { return a == o.a && b == o.b && n == o.n; }
+    void push_back(uint64_t v) {
+        n++;
+        a ^= v + 0x9E3779B97F4A7C15ull + (a << 6) + (a >> 2);
+        a *= 0xFF51AFD7ED558CCDull;
+        b = (b ^ (v * 0xC4CEB9FE1A85EC53ull)) * 0x100000001B3ull;
+        b ^= b >> 29;
+    }
+};
+struct GraphKeyHash {
+    size_t operator()(const GraphKey & k) const { return (size_t) (k.a ^ (k.b * 31)); }
+};
+
+static void fp_tensor(GraphKey & k, const ggml_tensor * t) {
+    k.push_back((uint64_t) (uintptr_t) t);
+    k.push_back((uint64_t) t->type | ((uint64_t) t->op << 16) | ((uint64_t) (uint32_t) t->flags << 32));
+    for (int i = 0; i < 4; i++) k.push_back((uint64_t) t->ne[i]);
+    for (int i = 0; i < 4; i++) k.push_back((uint64_t) t->nb[i]);
+    k.push_back((uint64_t) (uintptr_t) t->view_src);
+    k.push_back((uint64_t) t->view_offs);
+    k.push_back((uint64_t) (uintptr_t) t->data);
+    k.push_back((uint64_t) (uintptr_t) t->buffer);
+    static_assert(GGML_MAX_OP_PARAMS % sizeof(uint64_t) == 0, "op_params size");
+    for (size_t i = 0; i < GGML_MAX_OP_PARAMS / sizeof(uint64_t); i++) {
+        uint64_t v;
+        memcpy(&v, (const char *) t->op_params + i * sizeof(uint64_t), sizeof(v));
+        k.push_back(v);
+    }
+    for (int i = 0; i < GGML_MAX_SRC; i++) k.push_back((uint64_t) (uintptr_t) t->src[i]);
 }
 
-static std::string fingerprint(const ggml_cgraph * g, bool mat_all, const std::unordered_set<const ggml_tensor *> & keep) {
-    std::string k;
-    k.reserve(1 << 18);
+static GraphKey fingerprint(const ggml_cgraph * g, bool mat_all, const std::unordered_set<const ggml_tensor *> & keep) {
+    GraphKey k;
     k.push_back(mat_all ? 1 : 0);
     const int n = ggml_graph_n_nodes(const_cast<ggml_cgraph *>(g));
     for (int i = 0; i < n; i++) {
@@ -392,7 +410,7 @@ struct Compiled {
 };
 
 struct Backend {
-    std::unordered_map<std::string, std::shared_ptr<Compiled>> by_graph;  // graph fingerprint -> program
+    std::unordered_map<GraphKey, std::shared_ptr<Compiled>, GraphKeyHash> by_graph;  // graph fingerprint -> program
     std::unordered_map<std::string, ProgEntry> programs;                   // program text -> compiled program
     uint64_t tick = 0;
     size_t   max_programs = [] { const char * v = getenv("GGML_TPU_MAX_PROGRAMS"); return (size_t) (v ? atoll(v) : 64); }();
@@ -458,7 +476,7 @@ static ggml_status be_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph
         auto t0 = clk::now();
         const bool mat_all = env_flag("GGML_TPU_MATERIALIZE_ALL");
         std::shared_ptr<Compiled> C;
-        std::string key;
+        GraphKey key;
         {
             std::lock_guard<std::mutex> lk(keep_mu);
             key = fingerprint(cgraph, mat_all, keep_set);
@@ -473,7 +491,7 @@ static ggml_status be_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph
         }
         const Lowered & L = C->L;
         if (L.outputs.empty()) {
-            be->by_graph.emplace(std::move(key), C);
+            be->by_graph.emplace(key, C);
             return GGML_STATUS_SUCCESS;
         }
         auto t1 = clk::now();
@@ -504,7 +522,7 @@ static ggml_status be_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph
             C->pe = &it->second;
             C->L.mlir.clear();
             C->L.mlir.shrink_to_fit();
-            be->by_graph.emplace(std::move(key), C);
+            be->by_graph.emplace(key, C);
         }
         C->pe->last_use = ++be->tick;
         Program p = C->pe->p;

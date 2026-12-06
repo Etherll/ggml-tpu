@@ -65,6 +65,9 @@ std::string Builder::finish(const std::vector<V> & results) {
     for (size_t i = 0; i < params_.size(); i++) {
         if (i) m << ", ";
         m << params_[i].id << ": " << ttype(params_[i]);
+        for (auto & a : aliases_) {
+            if (a.first == i) m << " {tf.aliasing_output = " << a.second << " : i32}";
+        }
     }
     m << ") -> (";
     for (size_t i = 0; i < results.size(); i++) { if (i) m << ", "; m << ttype(results[i]); }
@@ -279,6 +282,22 @@ V Builder::reduce(const V & a, const std::vector<int64_t> & dims, const char * k
           << "      \"stablehlo.return\"(" << z << ") : (" << st << ") -> ()\n"
           << "    }) {dimensions = " << arr(dims) << "} : (" << ttype(a) << ", " << st << ") -> " << ttype(r) << "\n";
     return r;
+}
+
+V Builder::sort_payload(const V & keys, const V & payload, int64_t dim, bool descending) {
+    const std::string res = fresh();
+    std::string a = fresh(), b = fresh(), c = fresh(), d = fresh(), z = fresh();
+    const std::string sk = ttype({}, keys.et), sp = ttype({}, payload.et);
+    const char * cmp_type = (keys.et == "f32" || keys.et == "f16" || keys.et == "bf16") ? "TOTALORDER" : "SIGNED";
+    body_ << "    " << res << ":2 = \"stablehlo.sort\"(" << keys.id << ", " << payload.id << ") ({\n"
+          << "    ^bb0(" << a << ": " << sk << ", " << b << ": " << sk << ", " << c << ": " << sp << ", " << d << ": " << sp << "):\n"
+          << "      " << z << " = \"stablehlo.compare\"(" << a << ", " << b << ") {comparison_direction = #stablehlo<comparison_direction "
+          << (descending ? "GT" : "LT") << ">, compare_type = #stablehlo<comparison_type " << cmp_type << ">} : (" << sk << ", " << sk
+          << ") -> tensor<i1>\n"
+          << "      \"stablehlo.return\"(" << z << ") : (tensor<i1>) -> ()\n"
+          << "    }) {dimension = " << dim << " : i64, is_stable = true} : (" << ttype(keys) << ", " << ttype(payload) << ") -> ("
+          << ttype(keys) << ", " << ttype(payload) << ")\n";
+    return V{res + "#1", payload.sh, payload.et};
 }
 
 V Builder::dot_general(const V & lhs, const V & rhs,
