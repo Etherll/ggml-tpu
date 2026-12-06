@@ -40,7 +40,11 @@ Colab v5e-1, 2026-12-06, libtpu 0.0.50, llama.cpp = Unsloth Studio's source tree
 | + flash attention | int8c | 1 | 18564 | 142.6 |
 | + flash attention | bf16 | 1 | 17369 | 81.6 |
 
-Through Unsloth Studio (its llama-server flags, `--parallel 4`), Q8_0: 139–141 tok/s decode (server timings, 300-token replies), 0.29 s to first streamed token. Empty program cache: model load 18.7 s, first short reply 5.1 s, next 0.5 s; first 1.8k-token prompt 49.6 s and first 2.8k-token prompt 67.4 s (new prompt-bucket × KV-window programs compile once, then come from the cache).
+Through Unsloth Studio (its llama-server flags, `--parallel 4`), Q8_0: 139–141 tok/s decode (server timings, 300-token replies), 0.29 s to first streamed token.
+
+Decode against context, same server flags, second pass (programs compiled): 141 tok/s at 15 tokens, 114 at 2k, 90 at 6k. Attention reads the KV cache at about 300 GB/s of the v5e's 819; contracting K/V in the cache's own row layout and a bf16 cache (`-ctk bf16 -ctv bf16`: 102 against 95 tok/s at 7k, within noise) did not change that.
+
+Compiles: every (ubatch bucket, KV window) pair is one XLA program, about 7 s to compile for this model. The first 1.7k-token prompt on an empty cache took 45 s, the first 2.7k-token one 38 s; after restarting the server, with the programs on disk, 5.4 s and 4.8 s. Within one server, the first time a reply's context crosses a window boundary (256, 512, 1024, ...) generation stalls once for that compile (21.6 tok/s for that 128-token reply, 114 the next time). `LLAMA_KV_PAD=full` needs one program per ubatch size only, at the cost of decode speed at short contexts (the whole cache is read every token).
 
 Perplexity, `llama-perplexity -c 512 --chunks 16` on 685 kB of Markdown docs:
 
